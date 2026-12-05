@@ -31,6 +31,18 @@ args=(
 	--enable-{jni,mediacodec,mbedtls,libdav1d,libxml2} --disable-vulkan
 	--disable-static --enable-shared --enable-{gpl,version3}
 
+	# Give this ffmpeg library names of its own.
+	#
+	# The app also ships ffmpeg-kit, which carries a full ffmpeg built from
+	# these same buildscripts. Android has no versioned sonames, so two
+	# libavcodec.so cannot coexist and whichever one the APK packages is the
+	# one mpv loads - which until now was ffmpeg-kit's, making any patch to
+	# this ffmpeg invisible at runtime. --build-suffix is ffmpeg's own
+	# mechanism for this: the libraries become libavcodec_mpv.so and so on,
+	# with sonames to match, so mpv links the ffmpeg built here and ffmpeg-kit
+	# keeps its own. Nothing is decided by packaging order any more.
+	--build-suffix=_mpv
+
 	# disable unneeded parts
 	--disable-{stripping,doc,programs}
 	# to keep the build lean we disable some feature quite aggressively:
@@ -43,3 +55,17 @@ args=(
 
 make -j$cores
 make DESTDIR="$prefix_dir" install
+
+# --build-suffix also renames the pkg-config files, so ffmpeg installs
+# libavcodec_mpv.pc and nothing called libavcodec.pc. mpv's meson asks
+# pkg-config for the plain names, so give it those, pointing at the suffixed
+# libraries (the generated Libs line already reads -lavcodec_mpv).
+#
+# The unsuffixed libraries are also removed here: a tree built before the
+# suffix existed still has them, and they would satisfy a link that should
+# have gone to the suffixed ones.
+pcdir="$prefix_dir/lib/pkgconfig"
+for l in avcodec avdevice avfilter avformat avutil postproc swresample swscale; do
+	[ -f "$pcdir/lib${l}_mpv.pc" ] && cp "$pcdir/lib${l}_mpv.pc" "$pcdir/lib${l}.pc"
+	rm -f "$prefix_dir/lib/lib${l}".so*
+done

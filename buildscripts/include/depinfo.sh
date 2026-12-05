@@ -16,6 +16,7 @@ v_fribidi=1.0.16
 v_freetype=2.14.2
 v_mbedtls=3.6.5
 v_ffmpeg=n7.1
+v_mpv=6a981983120a7008d206bfd754837749ab8ea128
 v_libxml2=2.15.2
 v_fontconfig=2.17.1
 

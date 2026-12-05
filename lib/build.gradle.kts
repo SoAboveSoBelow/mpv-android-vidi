@@ -29,6 +29,14 @@ android {
 
     packagingOptions {
         jniLibs {
+            // These are the unsuffixed ffmpeg names, which this build no longer
+            // produces - see --build-suffix in buildscripts/scripts/ffmpeg.sh.
+            // They were excluded because the app got its ffmpeg from ffmpeg-kit
+            // instead; that is what made a patched ffmpeg here have no effect at
+            // runtime. The libavcodec_mpv.so set is deliberately NOT excluded:
+            // it is mpv's own ffmpeg and has to ship with it. The entries are
+            // kept so a tree with stale unsuffixed libraries in lib/src/main/libs
+            // does not start shipping them again.
             excludes.addAll(
                listOf(
                    "**/libavcodec.so",

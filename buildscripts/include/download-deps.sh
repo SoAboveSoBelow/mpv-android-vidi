@@ -22,6 +22,7 @@ if [ ! -d ffmpeg ]; then
     git clone --branch $v_ffmpeg --depth 1 https://github.com/FFmpeg/FFmpeg ffmpeg
     cd ffmpeg
     git apply ../../patches/ffmpeg_force_mpegts.patch
+    git apply ../../patches/ffmpeg_mediacodec_adaptive.patch
     cd ..
 fi
 
@@ -77,6 +78,15 @@ fi
 [ ! -d libplacebo ] && git clone --depth 1 --recursive https://github.com/haasn/libplacebo
 
 # mpv
-[ ! -d mpv ] && git clone --depth 1 https://github.com/mpv-player/mpv
+if [ ! -d mpv ]; then
+	mkdir mpv
+	cd mpv
+	git init -q
+	git remote add origin https://github.com/mpv-player/mpv
+	git fetch --depth 1 -q origin $v_mpv
+	git checkout -q FETCH_HEAD
+	git apply ../../patches/mpv_adaptive_segment_reuse.patch
+	cd ..
+fi
 
 cd ..

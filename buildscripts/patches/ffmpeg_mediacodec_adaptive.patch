@@ -1,0 +1,62 @@
+diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
+index cc55b30..c67a2de 100644
+--- a/libavcodec/mediacodecdec.c
++++ b/libavcodec/mediacodecdec.c
+@@ -57,6 +57,9 @@ typedef struct MediaCodecH264DecContext {
+     int amlogic_mpeg2_api23_workaround;
+ 
+     int use_ndk_codec;
++
++    int max_width;
++    int max_height;
+ } MediaCodecH264DecContext;
+ 
+ static av_cold int mediacodec_decode_close(AVCodecContext *avctx)
+@@ -437,6 +440,36 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
+     if (avctx->codec_type == AVMEDIA_TYPE_VIDEO) {
+         ff_AMediaFormat_setInt32(format, "width", avctx->width);
+         ff_AMediaFormat_setInt32(format, "height", avctx->height);
++
++        /* Adaptive playback: when the caller knows the largest frame size the
++         * decoder may be asked to decode (because it may switch between
++         * renditions of one stream mid-playback), configure the codec for that
++         * size up front. Output buffers are then allocated large enough for
++         * any of them, and a resolution change arriving in band is absorbed
++         * without an output port reconfiguration. Without this the codec is
++         * sized for the first rendition and a switch up stalls the output. */
++        /* Done unconditionally. A codec configured without these keys is not
++         * in adaptive mode at all, so ANY mid-stream resolution change is
++         * undefined for it - smaller as well as larger. Leaving it to the
++         * caller to opt in meant the common case stayed broken whenever the
++         * option did not arrive, which is not a failure mode worth having for
++         * the sake of some output buffer memory. The caller's values are used
++         * when given; otherwise the codec is sized for a generous multiple of
++         * the opening format, which covers any rendition of the same content. */
++        int max_width = FFMAX(s->max_width, avctx->width);
++        int max_height = FFMAX(s->max_height, avctx->height);
++        if (s->max_width <= 0 || s->max_height <= 0) {
++            max_width = FFMIN(FFMAX(avctx->width * 2, 1920), 3840);
++            max_height = FFMIN(FFMAX(avctx->height * 2, 1088), 2176);
++            max_width = FFMAX(max_width, avctx->width);
++            max_height = FFMAX(max_height, avctx->height);
++        }
++        ff_AMediaFormat_setInt32(format, "max-width", max_width);
++        ff_AMediaFormat_setInt32(format, "max-height", max_height);
++        av_log(avctx, AV_LOG_INFO,
++               "Configuring MediaCodec for adaptive playback up to %dx%d "
++               "(opening at %dx%d)\n",
++               max_width, max_height, avctx->width, avctx->height);
+     } else {
+         ff_AMediaFormat_setInt32(format, "channel-count", avctx->ch_layout.nb_channels);
+         ff_AMediaFormat_setInt32(format, "sample-rate", avctx->sample_rate);
+@@ -599,6 +632,10 @@ static const AVOption ff_mediacodec_vdec_options[] = {
+                      OFFSET(delay_flush), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, VD },
+     { "ndk_codec", "Use MediaCodec from NDK",
+                    OFFSET(use_ndk_codec), AV_OPT_TYPE_BOOL, {.i64 = -1}, -1, 1, VD },
++    { "max_width", "Largest frame width that may occur mid-stream (adaptive playback)",
++                   OFFSET(max_width), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, VD },
++    { "max_height", "Largest frame height that may occur mid-stream (adaptive playback)",
++                   OFFSET(max_height), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, VD },
+     { NULL }
+ };
+ 

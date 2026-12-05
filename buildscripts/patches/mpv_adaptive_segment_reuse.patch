@@ -1,0 +1,609 @@
+diff --git a/demux/demux.c b/demux/demux.c
+index 296993b..e768760 100644
+--- a/demux/demux.c
++++ b/demux/demux.c
+@@ -245,6 +245,13 @@ struct demux_internal {
+     bool tracks_switched;       // thread needs to inform demuxer of this
+     bool nav_refresh;           // thread needs to call desc->nav_refresh
+ 
++    // Queued timeline tail replacement; thread needs to call
++    // desc->replace_segments. See demux_replace_timeline_tail().
++    bool tl_replace;
++    int tl_replace_par;
++    double tl_replace_from, tl_replace_end;
++    char *tl_replace_url;
++
+     atomic_bool seeking;        // there's a seek queued; read unlocked
+                                 // by demux_read_interrupted()
+     int seek_flags;             // flags for next seek (if seeking==true)
+@@ -2588,6 +2595,18 @@ static void execute_trackswitch(struct demux_internal *in)
+     mp_mutex_lock(&in->lock);
+ }
+ 
++static void execute_segment_replace(struct demux_internal *in)
++{
++    in->tl_replace = false;
++
++    mp_mutex_unlock(&in->lock);
++
++    if (in->d_thread->desc->replace_segments)
++        in->d_thread->desc->replace_segments(in->d_thread);
++
++    mp_mutex_lock(&in->lock);
++}
++
+ static void execute_nav_refresh(struct demux_internal *in)
+ {
+     in->nav_refresh = false;
+@@ -2722,6 +2741,10 @@ static bool thread_work(struct demux_internal *in)
+         execute_nav_refresh(in);
+         return true;
+     }
++    if (in->tl_replace) {
++        execute_segment_replace(in);
++        return true;
++    }
+     if (in->need_back_seek) {
+         perform_backward_seek(in);
+         return true;
+@@ -4337,6 +4360,49 @@ void demuxer_select_track(struct demuxer *demuxer, struct sh_stream *stream,
+     mp_mutex_unlock(&in->lock);
+ }
+ 
++bool demux_replace_timeline_tail(struct demuxer *demuxer, int par,
++                                 double from_pts, const char *url,
++                                 double end_pts)
++{
++    struct demux_internal *in = demuxer->in;
++
++    if (!in->d_thread->desc->replace_segments || !url || !url[0])
++        return false;
++
++    mp_mutex_lock(&in->lock);
++    talloc_free(in->tl_replace_url);
++    in->tl_replace_url = talloc_strdup(in, url);
++    in->tl_replace_par = par;
++    in->tl_replace_from = from_pts;
++    in->tl_replace_end = end_pts;
++    in->tl_replace = true;
++    if (in->threading) {
++        mp_cond_signal(&in->wakeup);
++    } else {
++        execute_segment_replace(in);
++    }
++    mp_mutex_unlock(&in->lock);
++    return true;
++}
++
++bool demux_take_timeline_replace(struct demuxer *demuxer, int *par,
++                                 double *from_pts, char **url, double *end_pts)
++{
++    struct demux_internal *in = demuxer->in;
++
++    mp_mutex_lock(&in->lock);
++    char *u = in->tl_replace_url;
++    in->tl_replace_url = NULL;
++    if (u) {
++        *par = in->tl_replace_par;
++        *from_pts = in->tl_replace_from;
++        *end_pts = in->tl_replace_end;
++        *url = talloc_steal(NULL, u);
++    }
++    mp_mutex_unlock(&in->lock);
++    return !!u;
++}
++
+ void demux_set_stream_group(struct demuxer *demuxer,
+                             struct sh_stream_group *group)
+ {
+diff --git a/demux/demux.h b/demux/demux.h
+index 00e3f5a..fe3b30a 100644
+--- a/demux/demux.h
++++ b/demux/demux.h
+@@ -153,6 +153,10 @@ typedef struct demuxer_desc {
+     void (*close)(struct demuxer *demuxer);
+     void (*seek)(struct demuxer *demuxer, double rel_seek_secs, int flags);
+     void (*switched_tracks)(struct demuxer *demuxer);
++    // Optional. Called on the demuxer thread when a timeline tail replacement
++    // has been queued with demux_replace_timeline_tail(); the callback picks
++    // the payload up with demux_take_timeline_replace().
++    void (*replace_segments)(struct demuxer *demuxer);
+     // See timeline.c
+     void (*load_timeline)(struct timeline *tl);
+ } demuxer_desc_t;
+@@ -353,6 +357,24 @@ void demux_get_reader_state(struct demuxer *demuxer, struct demux_reader_state *
+ 
+ void demux_block_reading(struct demuxer *demuxer, bool block);
+ 
++// Replace everything in a timeline par at or after from_pts with a single part
++// that plays url from from_pts to end_pts. The part currently being read is
++// never discarded, and neither are the parts before it: a replacement that
++// would cut into the current part starts after it instead. Queued packets are
++// untouched, so what is already buffered plays out and remains seekable.
++//
++// Queues the change; it is carried out on the demuxer thread by the demuxer's
++// replace_segments callback. Returns false if the demuxer has no such callback.
++bool demux_replace_timeline_tail(struct demuxer *demuxer, int par,
++                                 double from_pts, const char *url,
++                                 double end_pts);
++
++// For the replace_segments callback: takes ownership of the queued payload.
++// url is allocated with talloc and becomes the caller's. Returns false if
++// nothing is queued.
++bool demux_take_timeline_replace(struct demuxer *demuxer, int *par,
++                                 double *from_pts, char **url, double *end_pts);
++
+ void demuxer_select_track(struct demuxer *demuxer, struct sh_stream *stream,
+                           double ref_pts, bool selected);
+ void demuxer_refresh_track(struct demuxer *demuxer, struct sh_stream *stream,
+diff --git a/demux/demux_timeline.c b/demux/demux_timeline.c
+index 56c10e7..87be81f 100644
+--- a/demux/demux_timeline.c
++++ b/demux/demux_timeline.c
+@@ -17,17 +17,23 @@
+ 
+ #include <assert.h>
+ #include <limits.h>
++#include <string.h>
+ 
+ #include "common/common.h"
+ #include "common/msg.h"
+ 
+ #include "demux.h"
++#include "packet.h"
+ #include "timeline.h"
+ #include "stheader.h"
+ #include "stream/stream.h"
+ #include "options/m_config_core.h"
+ #include "options/options.h"
+ 
++// Shortest part demux_replace_timeline_tail() will leave behind or create, in
++// seconds. Below roughly this a part can hold no keyframe at all.
++#define MIN_PART_LENGTH 2.0
++
+ struct segment {
+     int index; // index into virtual_source.segments[] (and timeline.parts[])
+     double start, end;
+@@ -43,6 +49,15 @@ struct segment {
+     // Uses NULL for streams that do not appear in the virtual timeline.
+     struct virtual_stream **stream_map;
+     int num_stream_map;
++    // Parameter sets to hand to the decoder in band on the first packet this
++    // segment produces, taken from the source when the segment was created by
++    // demux_replace_timeline_tail(). Containers like mp4 keep these out of
++    // band, so a decoder kept running across the boundary would otherwise go
++    // on decoding with the previous segment's - and a hardware decoder in
++    // adaptive mode would never learn the frame size had changed, leaving
++    // everything downstream sampling the old one.
++    uint8_t *new_extradata;
++    int new_extradata_size;
+ };
+ 
+ // Information for each stream on the virtual timeline. (Mirrors streams
+@@ -52,6 +67,10 @@ struct virtual_stream {
+     bool selected;              // ==demux_stream_is_selected(sh)
+     int eos_packets;            // deal with b-frame delay
+     struct virtual_source *src; // group this stream is part of
++    // Codec params of the source segment the last packet came from. Used to
++    // detect a parameter change at a segment boundary, so the new parameter
++    // sets can be sent along in band.
++    struct mp_codec_params *last_codec;
+ };
+ 
+ // This represents a single timeline source. (See timeline.pars[]. For each
+@@ -328,11 +347,41 @@ static void do_read_next_packet(struct demuxer *demuxer,
+     if (pkt->stream < 0 || pkt->stream >= seg->num_stream_map)
+         goto drop;
+ 
+-    if (!src->no_clip || src->delay_open) {
+-        pkt->segmented = true;
+-        if (!pkt->codec)
+-            pkt->codec = demux_get_stream(seg->d, pkt->stream)->codec;
++    struct virtual_stream *vs = seg->stream_map[pkt->stream];
++    if (!vs)
++        goto drop;
++
++    struct mp_codec_params *seg_codec =
++        demux_get_stream(seg->d, pkt->stream)->codec;
++
++    // Always tell the decoder which codec params the packet was demuxed with,
++    // including when the timeline does not clip. Segments are separate
++    // demuxers, so this is the only way the decoder can tell a parameter
++    // change at a segment boundary apart from a continuation.
++    if (!pkt->codec)
++        pkt->codec = seg_codec;
++
++    // The parameter sets themselves are out of band in some containers (avcC
++    // in mp4), so a decoder kept across the boundary would otherwise keep
++    // decoding with the previous segment's. Send them in band on the first
++    // packet of the new segment; libavcodec applies them to the decoder and
++    // to the mp4toannexb filters without a reinitialization.
++    if (seg->new_extradata && seg->new_extradata_size > 0 &&
++        vs->sh->type == STREAM_VIDEO)
++    {
++        int r = demux_packet_set_new_extradata(pkt, seg->new_extradata,
++                                               seg->new_extradata_size);
++        MP_VERBOSE(demuxer, "stream %d: carrying %d bytes of new parameter "
++                   "sets across the segment boundary (%s)\n",
++                   vs->sh->index, seg->new_extradata_size,
++                   r < 0 ? "FAILED" : "ok");
++        TA_FREEP(&seg->new_extradata);
++        seg->new_extradata_size = 0;
+     }
++    vs->last_codec = seg_codec;
++
++    if (!src->no_clip || src->delay_open)
++        pkt->segmented = true;
+     if (!src->no_clip) {
+         if (pkt->start == MP_NOPTS_VALUE || pkt->start < seg->start)
+             pkt->start = seg->start;
+@@ -340,10 +389,6 @@ static void do_read_next_packet(struct demuxer *demuxer,
+             pkt->end = seg->end;
+     }
+ 
+-    struct virtual_stream *vs = seg->stream_map[pkt->stream];
+-    if (!vs)
+-        goto drop;
+-
+     // for refresh seeks, demux.c prefers monotonically increasing packet pos
+     // since the packet pos is meaningless anyway for timeline, use it
+     if (pkt->pos >= 0)
+@@ -842,6 +887,159 @@ static void d_switched_tracks(struct demuxer *demuxer)
+     reselect_streams(demuxer);
+ }
+ 
++// Replace the tail of a par's part list, so the source a timeline plays from
++// can be changed while it is playing. See demux_replace_timeline_tail().
++//
++// What is already buffered is not touched: the part being read keeps its
++// demuxer and its queued packets, and the parts before it keep theirs, so
++// playback continues out of the buffer and seeking back into it still works.
++// The handover happens where it always does, in switch_segment(), when the
++// current part reaches the new boundary.
++static void d_replace_segments(struct demuxer *demuxer)
++{
++    struct priv *p = demuxer->priv;
++
++    int par;
++    double from, end;
++    char *url;
++    if (!demux_take_timeline_replace(demuxer, &par, &from, &url, &end))
++        return;
++
++    if (par < 0 || par >= p->num_sources) {
++        MP_WARN(demuxer, "timeline replace: no par %d\n", par);
++        talloc_free(url);
++        return;
++    }
++
++    struct virtual_source *src = p->sources[par];
++
++    // First part at or after the switch point, and never before the end of
++    // the part being read - its packets are already in flight.
++    int keep = src->num_segments;
++    for (int n = 0; n < src->num_segments; n++) {
++        if (src->segments[n]->start >= from) {
++            keep = n;
++            break;
++        }
++    }
++    for (int n = 0; n < src->num_segments; n++) {
++        if (src->segments[n] == src->current) {
++            if (keep <= n)
++                keep = n + 1;
++            break;
++        }
++    }
++    if (keep < 1 || keep > src->num_segments) {
++        talloc_free(url);
++        return;
++    }
++
++    // Never behind what has already been demuxed, and never so close to the
++    // start of the part being cut that it is left with nothing in it. A part
++    // whose end equals its own start contains no keyframe, no packets and
++    // nothing to decode: the reader walks straight through it and the decoder
++    // is flushed for nothing, which shows up as a corrupt stretch at exactly
++    // the point of the switch.
++    double boundary = MPMAX(from, src->segments[keep - 1]->start + MIN_PART_LENGTH);
++    if (src->dts != MP_NOPTS_VALUE)
++        boundary = MPMAX(boundary, src->dts + MIN_PART_LENGTH);
++
++    // Parts past the boundary have never been read from, so freeing their
++    // demuxers cannot strand packets - see the note in reopen_lazy_segments().
++    for (int n = keep; n < src->num_segments; n++) {
++        struct segment *seg = src->segments[n];
++        if (seg->d)
++            demux_free(seg->d);
++        talloc_free(seg);
++    }
++    src->num_segments = keep;
++
++    src->segments[keep - 1]->end = boundary;
++
++    struct segment *seg = talloc_ptrtype(src, seg);
++    *seg = (struct segment){
++        .index = keep,
++        .start = boundary,
++        .end = end > boundary ? end : MP_NOPTS_VALUE,
++        .d_start = boundary,
++        .lazy = true,
++    };
++    seg->url = talloc_strdup(seg, url);
++
++    associate_streams(demuxer, src, seg);
++
++    MP_TARRAY_APPEND(src, src->segments, src->num_segments, seg);
++
++    // Open and seek it now, rather than leaving it to be opened when the
++    // boundary is reached.
++    //
++    // A lazily opened part connects and seeks at the moment the part before it
++    // runs out, which is exactly when there is nothing left to play if that
++    // takes any time at all - the buffer is no longer being filled by the old
++    // part and drains while the new source is still negotiating. Opening here
++    // means the new source is connected, positioned and filling while the old
++    // one still holds everything up to the boundary, which is what a segmented
++    // player gets from having fetched the next segment in advance.
++    //
++    // This runs on the demuxer thread, the same thread that opens lazy
++    // segments, so it is no more disruptive than that already is.
++    struct demuxer_params params = {
++        .init_fragment = src->tl->init_fragment,
++        .skip_lavf_probing = src->tl->dash,
++        .stream_flags = demuxer->stream_origin,
++        .depth = demuxer->depth + 1,
++    };
++    seg->d = demux_open_url(seg->url, &params, demuxer->cancel, demuxer->global);
++    if (seg->d) {
++        associate_streams(demuxer, src, seg);
++
++        // Take the new source's parameter sets now, while it is open and
++        // before a single packet has been read from it, and hand them to the
++        // first packet it produces. Comparing codec objects as the packets go
++        // past was too indirect to rely on: it never fired, so a hardware
++        // decoder in adaptive mode was fed a different frame size without ever
++        // being told, and kept its old output format.
++        for (int n = 0; n < demux_get_num_stream(seg->d); n++) {
++            struct sh_stream *sh = demux_get_stream(seg->d, n);
++            if (sh->type != STREAM_VIDEO || !sh->codec->extradata ||
++                sh->codec->extradata_size <= 0)
++                continue;
++            seg->new_extradata = talloc_memdup(seg, sh->codec->extradata,
++                                               sh->codec->extradata_size);
++            seg->new_extradata_size = sh->codec->extradata_size;
++            MP_VERBOSE(demuxer, "timeline replace: %d bytes of parameter sets "
++                       "ready for the new part\n", seg->new_extradata_size);
++            break;
++        }
++
++        if (!src->no_clip) {
++            demux_set_ts_offset(seg->d, seg->start - seg->d_start);
++        } else if (src->rebase) {
++            demux_set_ts_offset(seg->d, seg->start - seg->d->start_time);
++        }
++        demux_seek(seg->d, seg->start, SEEK_HR);
++    }
++
++    MP_VERBOSE(demuxer, "timeline replace: par %d plays %s from %f (%s)\n",
++               par, seg->url, boundary,
++               seg->d ? "open and prebuffering" : "will open at the boundary");
++
++    // The whole part list after every replace. Repeated replaces rewrite the
++    // end of one part and append another, and a list that has gone
++    // inconsistent - parts out of order, overlapping, ending before they
++    // start, or a gap between one and the next - is indistinguishable from a
++    // decode fault when you only see the picture.
++    for (int n = 0; n < src->num_segments; n++) {
++        struct segment *s = src->segments[n];
++        MP_VERBOSE(demuxer, "timeline parts: [%d] %f - %f (d_start %f)%s%s\n",
++                   n, s->start, s->end, s->d_start,
++                   s == src->current ? " CURRENT" : "",
++                   s->d ? " open" : " lazy");
++    }
++
++    talloc_free(url);
++}
++
+ const demuxer_desc_t demuxer_desc_timeline = {
+     .name = "timeline",
+     .desc = "timeline segments",
+@@ -850,4 +1048,5 @@ const demuxer_desc_t demuxer_desc_timeline = {
+     .close = d_close,
+     .seek = d_seek,
+     .switched_tracks = d_switched_tracks,
++    .replace_segments = d_replace_segments,
+ };
+diff --git a/demux/packet.c b/demux/packet.c
+index 45160d7..fd2e94b 100644
+--- a/demux/packet.c
++++ b/demux/packet.c
+@@ -420,3 +420,24 @@ int demux_packet_add_blockadditional(struct demux_packet *dp, uint64_t id,
+ 
+ #undef SKIP
+ }
++
++// Attach codec parameter sets to this packet, to be picked up in band by a
++// decoder that is being kept across a parameter change (as happens at a
++// timeline segment boundary between two renditions of the same stream).
++// libavcodec's decoders and the h264/hevc mp4toannexb bitstream filters both
++// act on this side data, so the new parameter sets reach a hardware decoder
++// that was configured with the previous ones.
++int demux_packet_set_new_extradata(struct demux_packet *dp, const void *data,
++                                   size_t size)
++{
++    if (!dp->avpacket || !data || !size || size > INT_MAX)
++        return -1;
++
++    uint8_t *sd = av_packet_new_side_data(dp->avpacket,
++                                          AV_PKT_DATA_NEW_EXTRADATA, size);
++    if (!sd)
++        return -1;
++
++    memcpy(sd, data, size);
++    return 0;
++}
+diff --git a/demux/packet.h b/demux/packet.h
+index b959d51..f16a5ad 100644
+--- a/demux/packet.h
++++ b/demux/packet.h
+@@ -58,7 +58,11 @@ typedef struct demux_packet {
+ 
+     // segmentation (ordered chapters, EDL)
+     bool segmented;
+-    struct mp_codec_params *codec;  // set to non-NULL iff segmented is set
++    // Codec params the packet was demuxed with. Always set by demux_timeline,
++    // even when the timeline does not clip (segmented == false), so that the
++    // decoder can tell a parameter change at a segment boundary apart from a
++    // continuation and adapt in place instead of being reinitialized.
++    struct mp_codec_params *codec;
+     double start, end;              // set to non-NOPTS iff segmented is set
+ 
+     // subtitles only
+@@ -93,6 +97,8 @@ void demux_packet_copy_attribs(struct demux_packet *dst, struct demux_packet *sr
+ int demux_packet_set_padding(struct demux_packet *dp, int start, int end);
+ int demux_packet_add_blockadditional(struct demux_packet *dp, uint64_t id,
+                                      void *data, size_t size);
++int demux_packet_set_new_extradata(struct demux_packet *dp, const void *data,
++                                   size_t size);
+ 
+ void demux_packet_unref_contents(struct demux_packet *dp);
+ void demux_packet_unref(struct demux_packet *dp);
+diff --git a/filters/f_decoder_wrapper.c b/filters/f_decoder_wrapper.c
+index 7a2ed91..ad8c780 100644
+--- a/filters/f_decoder_wrapper.c
++++ b/filters/f_decoder_wrapper.c
+@@ -953,13 +953,62 @@ void mp_decoder_wrapper_set_start_pts(struct mp_decoder_wrapper *d, double pts)
+     p->start_pts = pts;
+ }
+ 
++// Whether a decoder configured for *a can keep running when the stream
++// switches to *b. Codec params come from separate demuxers at a timeline
++// segment boundary, so they are never the same object even when they describe
++// the same stream; comparing them by value is what makes a boundary between
++// two renditions of one stream absorbable. Coded size and parameter sets may
++// change (the new parameter sets are delivered in band by demux_timeline);
++// anything the decoder instance is built around may not.
++static bool codec_reusable(struct mp_codec_params *a, struct mp_codec_params *b)
++{
++    if (a == b)
++        return true;
++    if (!a || !b || a->type != b->type)
++        return false;
++    if (!a->codec || !b->codec || strcmp(a->codec, b->codec) != 0)
++        return false;
++    if (a->bits_per_coded_sample != b->bits_per_coded_sample)
++        return false;
++    if (!!a->format_name != !!b->format_name ||
++        (a->format_name && strcmp(a->format_name, b->format_name) != 0))
++        return false;
++
++    switch (a->type) {
++    case STREAM_VIDEO:
++        // Coded size is included deliberately. Keeping one decoder across a
++        // size change requires the new parameter sets to reach it in band, and
++        // where they do not - mp4 keeps them out of band - nothing downstream
++        // ever learns the size changed: a hardware decoder holds the output
++        // format it was configured with and every buffer after the boundary is
++        // read at the wrong dimensions. Reinitializing is correct by
++        // construction. It costs a decoder init at the boundary, and that is
++        // hidden as long as the incoming source is already open and the
++        // boundary sits ahead of the playhead, which the timeline guarantees.
++        return a->disp_w == b->disp_w && a->disp_h == b->disp_h &&
++               a->rotate == b->rotate &&
++               a->stereo_mode == b->stereo_mode &&
++               a->dovi == b->dovi &&
++               a->dv_profile == b->dv_profile &&
++               a->chroma_location == b->chroma_location &&
++               pl_color_space_equal(&a->color, &b->color) &&
++               pl_color_repr_equal(&a->repr, &b->repr);
++    case STREAM_AUDIO:
++        return a->samplerate == b->samplerate &&
++               a->block_align == b->block_align &&
++               mp_chmap_equals(&a->channels, &b->channels);
++    default:
++        return false;
++    }
++}
++
+ static bool is_new_segment(struct priv *p, struct mp_frame frame)
+ {
+     if (frame.type != MP_FRAME_PACKET)
+         return false;
+     struct demux_packet *pkt = frame.data;
+     return (pkt->segmented && (pkt->start != p->start || pkt->end != p->end ||
+-                               pkt->codec != p->codec)) ||
++                               !codec_reusable(p->codec, pkt->codec))) ||
+            (p->play_dir < 0 && pkt->back_restart && p->packet_fed);
+ }
+ 
+@@ -996,6 +1045,15 @@ static void feed_packet(struct priv *p)
+         mp_assert(!p->new_segment);
+         p->new_segment = p->packet.data;
+         p->packet = MP_EOF_FRAME;
++    } else if (p->packet.type == MP_FRAME_PACKET) {
++        // A boundary the decoder can absorb does not go through the new
++        // segment path at all: there is nothing to drain and nothing to
++        // reinitialize, so just adopt the new parameters. The parameter sets
++        // travel with the packet.
++        struct demux_packet *pkt = p->packet.data;
++        if (pkt->codec && pkt->codec != p->codec &&
++            codec_reusable(p->codec, pkt->codec))
++            p->codec = pkt->codec;
+     }
+ 
+     mp_assert(p->packet.type == MP_FRAME_PACKET || p->packet.type == MP_FRAME_EOF);
+@@ -1160,8 +1218,9 @@ static void read_frame(struct priv *p)
+ 
+         if (new_segment->segmented) {
+             if (p->codec != new_segment->codec) {
++                bool reuse = codec_reusable(p->codec, new_segment->codec);
+                 p->codec = new_segment->codec;
+-                if (!decoder_wrapper_reinit(&p->public))
++                if (!reuse && !decoder_wrapper_reinit(&p->public))
+                     mp_filter_internal_mark_failed(p->decf);
+             }
+ 
+diff --git a/player/command.c b/player/command.c
+index ab2b30c..4068ac3 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -7127,6 +7127,25 @@ static void cmd_ab_loop(void *p)
+     }
+ }
+ 
++// Change what the timeline plays from a given point onwards, without
++// interrupting what is already buffered. See demux_replace_timeline_tail().
++static void cmd_timeline_replace_tail(void *p)
++{
++    struct mp_cmd_ctx *cmd = p;
++    struct MPContext *mpctx = cmd->mpctx;
++
++    if (!mpctx->demuxer) {
++        cmd->success = false;
++        return;
++    }
++
++    cmd->success = demux_replace_timeline_tail(mpctx->demuxer,
++                                               cmd->args[0].v.i,
++                                               cmd->args[1].v.d,
++                                               cmd->args[2].v.s,
++                                               cmd->args[3].v.d);
++}
++
+ static void cmd_align_cache_ab(void *p)
+ {
+     struct mp_cmd_ctx *cmd = p;
+@@ -8165,6 +8184,12 @@ const struct mp_cmd_def mp_cmds[] = {
+ 
+     { "ab-loop-align-cache", cmd_align_cache_ab },
+ 
++    { "timeline-replace-tail", cmd_timeline_replace_tail, {
++        {"par", OPT_INT(v.i)},
++        {"from", OPT_DOUBLE(v.d)},
++        {"url", OPT_STRING(v.s)},
++        {"end", OPT_DOUBLE(v.d), .flags = MP_CMD_OPT_ARG} } },
++
+     { "begin-vo-dragging", cmd_begin_vo_dragging },
+ 
+     { "update-clipboard", cmd_update_clipboard,
