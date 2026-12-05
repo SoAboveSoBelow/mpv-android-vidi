@@ -340,9 +340,9 @@ object Utils {
     )
 
     val VERSIONS = Versions(
-        mpv = "%MPV_VERSION%",
-        buildDate = "%DATE%",
-        libPlacebo = "%LIBPLACEBO_VERSION%",
-        ffmpeg = "%FFMPEG_VERSION%",
+        mpv = "v0.41.0-dev-g654e9382c",
+        buildDate = "Aug 23 2026 21:10:15",
+        libPlacebo = "v7.371.0",
+        ffmpeg = "b08d796",
     )
 }

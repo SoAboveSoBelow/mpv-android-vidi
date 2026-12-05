@@ -27,8 +27,9 @@ static inline mpv_node make_node_str(const char *s)
 }
 
 jni_func(jobject, grabThumbnail, jint dimension) {
-    MpvContext *ctx = get_context(env, obj);
-    CHECK_CTX(ctx);
+    CtxLock ctx_lock(env, obj);
+    MpvContext *ctx = ctx_lock.get();
+    CHECK_CTX_RET(ctx, nullptr);
 
     mpv_node result{};
     {

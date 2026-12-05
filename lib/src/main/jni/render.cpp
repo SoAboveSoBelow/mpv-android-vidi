@@ -13,7 +13,8 @@ extern "C" {
 };
 
 jni_func(void, attachSurface, jobject surface_) {
-    MpvContext *ctx = get_context(env, obj);
+    CtxLock ctx_lock(env, obj);
+    MpvContext *ctx = ctx_lock.get();
     CHECK_CTX(ctx);
 
     ctx->surface = env->NewGlobalRef(surface_);
@@ -26,7 +27,8 @@ jni_func(void, attachSurface, jobject surface_) {
 }
 
 jni_func(void, detachSurface) {
-    MpvContext *ctx = get_context(env, obj);
+    CtxLock ctx_lock(env, obj);
+    MpvContext *ctx = ctx_lock.get();
     CHECK_CTX(ctx);
 
     int64_t wid = 0;

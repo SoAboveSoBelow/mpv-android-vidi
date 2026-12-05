@@ -27,8 +27,9 @@ extern "C" {
 }
 
 jni_func(jint, setOptionString, jstring joption, jstring jvalue) {
-    MpvContext *ctx = get_context(env, obj);
-    CHECK_CTX(ctx);
+    CtxLock ctx_lock(env, obj);
+    MpvContext *ctx = ctx_lock.get();
+    CHECK_CTX_RET(ctx, 0);
 
     const char *option = env->GetStringUTFChars(joption, NULL);
     const char *value = env->GetStringUTFChars(jvalue, NULL);
@@ -43,7 +44,7 @@ jni_func(jint, setOptionString, jstring joption, jstring jvalue) {
 
 static int common_get_property(JNIEnv *env, MpvContext *ctx, jstring jproperty, mpv_format format, void *output)
 {
-    CHECK_CTX(ctx);
+    CHECK_CTX_RET(ctx, 0);
 
     const char *prop = env->GetStringUTFChars(jproperty, NULL);
     int result = mpv_get_property(ctx->mpv, prop, format, output);
@@ -58,7 +59,7 @@ static int common_get_property(JNIEnv *env, MpvContext *ctx, jstring jproperty, 
 
 static int common_set_property(JNIEnv *env, MpvContext *ctx, jstring jproperty, mpv_format format, void *value)
 {
-    CHECK_CTX(ctx);
+    CHECK_CTX_RET(ctx, 0);
 
     const char *prop = env->GetStringUTFChars(jproperty, NULL);
     int result = mpv_set_property(ctx->mpv, prop, format, value);
@@ -70,7 +71,8 @@ static int common_set_property(JNIEnv *env, MpvContext *ctx, jstring jproperty, 
 }
 
 jni_func(jobject, getPropertyInt, jstring jproperty) {
-    MpvContext *ctx = get_context(env, obj);
+    CtxLock ctx_lock(env, obj);
+    MpvContext *ctx = ctx_lock.get();
     int64_t value = 0;
     if (common_get_property(env, ctx, jproperty, MPV_FORMAT_INT64, &value) < 0)
         return NULL;
@@ -78,7 +80,8 @@ jni_func(jobject, getPropertyInt, jstring jproperty) {
 }
 
 jni_func(jobject, getPropertyDouble, jstring jproperty) {
-    MpvContext *ctx = get_context(env, obj);
+    CtxLock ctx_lock(env, obj);
+    MpvContext *ctx = ctx_lock.get();
     double value = 0;
     if (common_get_property(env, ctx, jproperty, MPV_FORMAT_DOUBLE, &value) < 0)
         return NULL;
@@ -86,7 +89,8 @@ jni_func(jobject, getPropertyDouble, jstring jproperty) {
 }
 
 jni_func(jobject, getPropertyBoolean, jstring jproperty) {
-    MpvContext *ctx = get_context(env, obj);
+    CtxLock ctx_lock(env, obj);
+    MpvContext *ctx = ctx_lock.get();
     int value = 0;
     if (common_get_property(env, ctx, jproperty, MPV_FORMAT_FLAG, &value) < 0)
         return NULL;
@@ -94,7 +98,8 @@ jni_func(jobject, getPropertyBoolean, jstring jproperty) {
 }
 
 jni_func(jstring, getPropertyString, jstring jproperty) {
-    MpvContext *ctx = get_context(env, obj);
+    CtxLock ctx_lock(env, obj);
+    MpvContext *ctx = ctx_lock.get();
     char *value;
     if (common_get_property(env, ctx, jproperty, MPV_FORMAT_STRING, &value) < 0)
         return NULL;
@@ -104,33 +109,38 @@ jni_func(jstring, getPropertyString, jstring jproperty) {
 }
 
 jni_func(void, setPropertyInt, jstring jproperty, jint jvalue) {
-    MpvContext *ctx = get_context(env, obj);
+    CtxLock ctx_lock(env, obj);
+    MpvContext *ctx = ctx_lock.get();
     int64_t value = static_cast<int64_t>(jvalue);
     common_set_property(env, ctx, jproperty, MPV_FORMAT_INT64, &value);
 }
 
 jni_func(void, setPropertyDouble, jstring jproperty, jdouble jvalue) {
-    MpvContext *ctx = get_context(env, obj);
+    CtxLock ctx_lock(env, obj);
+    MpvContext *ctx = ctx_lock.get();
     double value = static_cast<double>(jvalue);
     common_set_property(env, ctx, jproperty, MPV_FORMAT_DOUBLE, &value);
 }
 
 jni_func(void, setPropertyBoolean, jstring jproperty, jboolean jvalue) {
-    MpvContext *ctx = get_context(env, obj);
+    CtxLock ctx_lock(env, obj);
+    MpvContext *ctx = ctx_lock.get();
     int value = jvalue == JNI_TRUE ? 1 : 0;
     common_set_property(env, ctx, jproperty, MPV_FORMAT_FLAG, &value);
 }
 
 jni_func(void, setPropertyString, jstring jproperty, jstring jvalue) {
-    MpvContext *ctx = get_context(env, obj);
+    CtxLock ctx_lock(env, obj);
+    MpvContext *ctx = ctx_lock.get();
     const char *value = env->GetStringUTFChars(jvalue, NULL);
     common_set_property(env, ctx, jproperty, MPV_FORMAT_STRING, &value);
     env->ReleaseStringUTFChars(jvalue, value);
 }
 
 jni_func(jobject, getPropertyNode, jstring jproperty) {
-    MpvContext *ctx = get_context(env, obj);
-    CHECK_CTX(ctx);
+    CtxLock ctx_lock(env, obj);
+    MpvContext *ctx = ctx_lock.get();
+    CHECK_CTX_RET(ctx, nullptr);
 
     const char *property = env->GetStringUTFChars(jproperty, NULL);
 
@@ -148,7 +158,8 @@ jni_func(jobject, getPropertyNode, jstring jproperty) {
 }
 
 jni_func(void, setPropertyNode, jstring jproperty, jobject jnode) {
-    MpvContext *ctx = get_context(env, obj);
+    CtxLock ctx_lock(env, obj);
+    MpvContext *ctx = ctx_lock.get();
     CHECK_CTX(ctx);
 
     const char *property = env->GetStringUTFChars(jproperty, NULL);
@@ -169,7 +180,8 @@ jni_func(void, setPropertyNode, jstring jproperty, jobject jnode) {
 }
 
 jni_func(void, observeProperty, jstring property, jint format) {
-    MpvContext *ctx = get_context(env, obj);
+    CtxLock ctx_lock(env, obj);
+    MpvContext *ctx = ctx_lock.get();
     CHECK_CTX(ctx);
     const char *prop = env->GetStringUTFChars(property, NULL);
     int result = mpv_observe_property(ctx->mpv, 0, prop, (mpv_format)format);

@@ -54,6 +54,8 @@ static void prepare_environment(JNIEnv *env, jobject appctx) {
 jni_func(void, nativeCreate, jobject appctx) {
     prepare_environment(env, appctx);
 
+    /* Writer side: this publishes the handle that everything else reads. */
+    CtxWriteLock write_lock;
     MpvContext *ctx = get_context(env, obj);
     if (ctx && ctx->mpv)
         die("mpv is already initialized for this instance");
@@ -77,7 +79,8 @@ jni_func(void, nativeCreate, jobject appctx) {
 }
 
 jni_func(void, nativeInit) {
-    MpvContext *ctx = get_context(env, obj);
+    CtxLock ctx_lock(env, obj);
+    MpvContext *ctx = ctx_lock.get();
     if (!ctx || !ctx->mpv)
         die("mpv is not created");
 
@@ -91,10 +94,33 @@ jni_func(void, nativeInit) {
 }
 
 jni_func(void, nativeDestroy) {
-    MpvContext *ctx = get_context(env, obj);
-    if (!ctx || !ctx->mpv) {
-        ALOGV("mpv destroy called but it's already destroyed");
-        return;
+    MpvContext *ctx;
+
+    /*
+     * Claim the context and unpublish it under the writer lock, then let the
+     * lock go before tearing anything down.
+     *
+     * Ordering matters in both directions. Taking the writer lock waits for
+     * every call already inside this instance to return, so nothing is using
+     * the context by the time it is claimed; clearing the handle first means
+     * no later call can find it either, and those arriving after this see a
+     * null handle and do nothing. Together that closes the window this used to
+     * have, where a call that had already read the handle went on using the
+     * context while it was being freed.
+     *
+     * And the teardown itself runs with the lock released, because it joins
+     * mpv's event thread - which dispatches into Java, where an observer may
+     * read a property and so take the reader side. Holding the writer lock
+     * across that join would deadlock.
+     */
+    {
+        CtxWriteLock write_lock;
+        ctx = get_context(env, obj);
+        if (!ctx || !ctx->mpv) {
+            ALOGV("mpv destroy called but it's already destroyed");
+            return;
+        }
+        set_context(env, obj, nullptr);
     }
 
     // poke event thread and wait for it to exit
@@ -110,11 +136,11 @@ jni_func(void, nativeDestroy) {
     }
 
     delete ctx;
-    set_context(env, obj, nullptr);
 }
 
 jni_func(void, command, jobjectArray jarray) {
-    MpvContext *ctx = get_context(env, obj);
+    CtxLock ctx_lock(env, obj);
+    MpvContext *ctx = ctx_lock.get();
     CHECK_CTX(ctx);
 
     const char *arguments[128] = {0};
@@ -137,8 +163,9 @@ jni_func(void, command, jobjectArray jarray) {
 }
 
 jni_func(jobject, commandNode, jobjectArray jarray) {
-    MpvContext *ctx = get_context(env, obj);
-    CHECK_CTX(ctx);
+    CtxLock ctx_lock(env, obj);
+    MpvContext *ctx = ctx_lock.get();
+    CHECK_CTX_RET(ctx, nullptr);
 
     int len = env->GetArrayLength(jarray);
     if (len == 0) die("commandNode called with empty array");
