@@ -1,5 +1,5 @@
 diff --git a/demux/demux.c b/demux/demux.c
-index 296993b..e768760 100644
+index 296993b63..e7687607d 100644
 --- a/demux/demux.c
 +++ b/demux/demux.c
 @@ -245,6 +245,13 @@ struct demux_internal {
@@ -97,7 +97,7 @@ index 296993b..e768760 100644
                              struct sh_stream_group *group)
  {
 diff --git a/demux/demux.h b/demux/demux.h
-index 00e3f5a..fe3b30a 100644
+index 00e3f5ad1..fe3b30a2c 100644
 --- a/demux/demux.h
 +++ b/demux/demux.h
 @@ -153,6 +153,10 @@ typedef struct demuxer_desc {
@@ -137,7 +137,7 @@ index 00e3f5a..fe3b30a 100644
                            double ref_pts, bool selected);
  void demuxer_refresh_track(struct demuxer *demuxer, struct sh_stream *stream,
 diff --git a/demux/demux_timeline.c b/demux/demux_timeline.c
-index 56c10e7..87be81f 100644
+index 56c10e7dd..fe514f10f 100644
 --- a/demux/demux_timeline.c
 +++ b/demux/demux_timeline.c
 @@ -17,17 +17,23 @@
@@ -191,7 +191,7 @@ index 56c10e7..87be81f 100644
  };
  
  // This represents a single timeline source. (See timeline.pars[]. For each
-@@ -328,11 +347,41 @@ static void do_read_next_packet(struct demuxer *demuxer,
+@@ -328,11 +347,46 @@ static void do_read_next_packet(struct demuxer *demuxer,
      if (pkt->stream < 0 || pkt->stream >= seg->num_stream_map)
          goto drop;
  
@@ -227,6 +227,8 @@ index 56c10e7..87be81f 100644
 +                   "sets across the segment boundary (%s)\n",
 +                   vs->sh->index, seg->new_extradata_size,
 +                   r < 0 ? "FAILED" : "ok");
++        if (r >= 0)
++            pkt->segment_params_in_band = true;
 +        TA_FREEP(&seg->new_extradata);
 +        seg->new_extradata_size = 0;
      }
@@ -234,10 +236,13 @@ index 56c10e7..87be81f 100644
 +
 +    if (!src->no_clip || src->delay_open)
 +        pkt->segmented = true;
++        // Geometry only: true whenever this part is not time-shifted against
++        // its source. Says nothing about whether the decoder may continue.
++        pkt->segment_continuous = seg->d_start == seg->start;
      if (!src->no_clip) {
          if (pkt->start == MP_NOPTS_VALUE || pkt->start < seg->start)
              pkt->start = seg->start;
-@@ -340,10 +389,6 @@ static void do_read_next_packet(struct demuxer *demuxer,
+@@ -340,10 +394,6 @@ static void do_read_next_packet(struct demuxer *demuxer,
              pkt->end = seg->end;
      }
  
@@ -248,7 +253,7 @@ index 56c10e7..87be81f 100644
      // for refresh seeks, demux.c prefers monotonically increasing packet pos
      // since the packet pos is meaningless anyway for timeline, use it
      if (pkt->pos >= 0)
-@@ -842,6 +887,159 @@ static void d_switched_tracks(struct demuxer *demuxer)
+@@ -842,6 +892,159 @@ static void d_switched_tracks(struct demuxer *demuxer)
      reselect_streams(demuxer);
  }
  
@@ -408,17 +413,26 @@ index 56c10e7..87be81f 100644
  const demuxer_desc_t demuxer_desc_timeline = {
      .name = "timeline",
      .desc = "timeline segments",
-@@ -850,4 +1048,5 @@ const demuxer_desc_t demuxer_desc_timeline = {
+@@ -850,4 +1053,5 @@ const demuxer_desc_t demuxer_desc_timeline = {
      .close = d_close,
      .seek = d_seek,
      .switched_tracks = d_switched_tracks,
 +    .replace_segments = d_replace_segments,
  };
 diff --git a/demux/packet.c b/demux/packet.c
-index 45160d7..fd2e94b 100644
+index 45160d7e0..b27457adb 100644
 --- a/demux/packet.c
 +++ b/demux/packet.c
-@@ -420,3 +420,24 @@ int demux_packet_add_blockadditional(struct demux_packet *dp, uint64_t id,
+@@ -197,6 +197,8 @@ void demux_packet_copy_attribs(struct demux_packet *dst, struct demux_packet *sr
+     dst->pos = src->pos;
+     dst->is_wrapped_avframe = src->is_wrapped_avframe;
+     dst->segmented = src->segmented;
++    dst->segment_continuous = src->segment_continuous;
++    dst->segment_params_in_band = src->segment_params_in_band;
+     dst->start = src->start;
+     dst->end = src->end;
+     dst->codec = src->codec;
+@@ -420,3 +422,24 @@ int demux_packet_add_blockadditional(struct demux_packet *dp, uint64_t id,
  
  #undef SKIP
  }
@@ -444,10 +458,30 @@ index 45160d7..fd2e94b 100644
 +    return 0;
 +}
 diff --git a/demux/packet.h b/demux/packet.h
-index b959d51..f16a5ad 100644
+index b959d513d..549da3032 100644
 --- a/demux/packet.h
 +++ b/demux/packet.h
-@@ -58,7 +58,11 @@ typedef struct demux_packet {
+@@ -48,6 +48,19 @@ typedef struct demux_packet {
+ 
+     // backward playback
+     bool back_restart : 1;  // restart point (reverse and return previous frames)
++    // This part reads its source from the same instant it occupies on the
++    // timeline, so the content is continuous with the part before it. A
++    // necessary condition for crossing the boundary without draining the
++    // decoder - never a sufficient one, which is why the decoder and not the
++    // demuxer makes that call. See is_new_segment() in f_decoder_wrapper.c.
++    bool segment_continuous : 1;
++
++    // This packet carries the new part's parameter sets with it, as
++    // AV_PKT_DATA_NEW_EXTRADATA. libavcodec applies them to the decoder as it
++    // is decoded, so a coded size change across this boundary is something the
++    // decoder does learn about - which is the condition codec_reusable()
++    // requires before it will keep a decoder across one.
++    bool segment_params_in_band : 1;
+     bool back_preroll : 1;  // initial discarded frame for smooth decoder reinit
+ 
+     // If true, cached_data is valid, while buffer/len are not.
+@@ -58,7 +71,11 @@ typedef struct demux_packet {
  
      // segmentation (ordered chapters, EDL)
      bool segmented;
@@ -460,7 +494,7 @@ index b959d51..f16a5ad 100644
      double start, end;              // set to non-NOPTS iff segmented is set
  
      // subtitles only
-@@ -93,6 +97,8 @@ void demux_packet_copy_attribs(struct demux_packet *dst, struct demux_packet *sr
+@@ -93,6 +110,8 @@ void demux_packet_copy_attribs(struct demux_packet *dst, struct demux_packet *sr
  int demux_packet_set_padding(struct demux_packet *dp, int start, int end);
  int demux_packet_add_blockadditional(struct demux_packet *dp, uint64_t id,
                                       void *data, size_t size);
@@ -470,10 +504,40 @@ index b959d51..f16a5ad 100644
  void demux_packet_unref_contents(struct demux_packet *dp);
  void demux_packet_unref(struct demux_packet *dp);
 diff --git a/filters/f_decoder_wrapper.c b/filters/f_decoder_wrapper.c
-index 7a2ed91..ad8c780 100644
+index 7a2ed91d6..b943cb545 100644
 --- a/filters/f_decoder_wrapper.c
 +++ b/filters/f_decoder_wrapper.c
-@@ -953,13 +953,62 @@ void mp_decoder_wrapper_set_start_pts(struct mp_decoder_wrapper *d, double pts)
+@@ -311,7 +311,11 @@ static void thread_unlock(struct priv *p)
+ // seek reset. This distinction exists only when using timeline stuff (EDL and
+ // ordered chapters). timeline stuff needs to reset the decoder state, but keep
+ // some of the user-relevant state.
+-static void reset_decoder(struct priv *p)
++// The bookkeeping half of a reset, without touching the decoder itself.
++//
++// Split out for the one caller that must not flush: a part boundary whose
++// codec is reusable. See the call in read_frame().
++static void reset_decoder_state(struct priv *p, bool flush_decoder)
+ {
+     p->first_packet_pdts = MP_NOPTS_VALUE;
+     p->start_pts = MP_NOPTS_VALUE;
+@@ -328,10 +332,15 @@ static void reset_decoder(struct priv *p)
+     p->new_segment = NULL;
+     p->start = p->end = MP_NOPTS_VALUE;
+ 
+-    if (p->decoder)
++    if (p->decoder && flush_decoder)
+         mp_filter_reset(p->decoder->f);
+ }
+ 
++static void reset_decoder(struct priv *p)
++{
++    reset_decoder_state(p, true);
++}
++
+ static void decf_reset(struct mp_filter *f)
+ {
+     struct priv *p = f->priv;
+@@ -953,13 +962,122 @@ void mp_decoder_wrapper_set_start_pts(struct mp_decoder_wrapper *d, double pts)
      p->start_pts = pts;
  }
  
@@ -484,7 +548,10 @@ index 7a2ed91..ad8c780 100644
 +// two renditions of one stream absorbable. Coded size and parameter sets may
 +// change (the new parameter sets are delivered in band by demux_timeline);
 +// anything the decoder instance is built around may not.
-+static bool codec_reusable(struct mp_codec_params *a, struct mp_codec_params *b)
++// [params_in_band] says the packet starting the new part carries its parameter
++// sets with it. Only then may a coded size change be reused across.
++static bool codec_reusable(struct mp_codec_params *a, struct mp_codec_params *b,
++                           bool params_in_band)
 +{
 +    if (a == b)
 +        return true;
@@ -509,8 +576,24 @@ index 7a2ed91..ad8c780 100644
 +        // construction. It costs a decoder init at the boundary, and that is
 +        // hidden as long as the incoming source is already open and the
 +        // boundary sits ahead of the playhead, which the timeline guarantees.
-+        return a->disp_w == b->disp_w && a->disp_h == b->disp_h &&
-+               a->rotate == b->rotate &&
++        // The size check above is conditional now, not gone. The comment
++        // was right that reuse across a size change needs the parameter sets
++        // to reach the decoder in band - and that is precisely what
++        // demux_timeline now does, attaching them as AV_PKT_DATA_NEW_EXTRADATA
++        // on the first packet of the new part and marking the packet. Where
++        // that did not happen the old rule stands unchanged.
++        //
++        // The other half, which this cannot check and the caller must
++        // guarantee, is that the decoder was configured for the largest
++        // rendition in the set. Vidi does that: RenditionTimeline.maxFrameSize
++        // over every rendition, passed as max_width/max_height. It is the same
++        // pairing media3 uses - getCodecMaxValues() over the track group, then
++        // REUSE_RESULT_YES_WITHOUT_RECONFIGURATION for a size change inside
++        // those bounds.
++        if (!params_in_band &&
++            (a->disp_w != b->disp_w || a->disp_h != b->disp_h))
++            return false;
++        return a->rotate == b->rotate &&
 +               a->stereo_mode == b->stereo_mode &&
 +               a->dovi == b->dovi &&
 +               a->dv_profile == b->dv_profile &&
@@ -531,13 +614,54 @@ index 7a2ed91..ad8c780 100644
      if (frame.type != MP_FRAME_PACKET)
          return false;
      struct demux_packet *pkt = frame.data;
++
++    // A part played into, by a decoder that is still holding the part before
++    // it, needs none of this.
++    //
++    // The new segment path drains the decoder to EOF and restarts it on the
++    // new part's first keyframe. Across a quality switch that drain is the
++    // gap: the pipeline empties and refills while the content either side of
++    // the boundary is continuous and the codec takes both. start and end are
++    // not decoder state - they clip output frames - so they can be adopted as
++    // the packets go past, which is what feed_packet() does.
++    //
++    // Two facts decide it, and both are known here rather than in the source.
++    // codec_reusable says the decoder can take the new parameters. packet_fed
++    // says its state is still the state these packets continue from: it is
++    // cleared by reset_decoder(), which every seek passes through before a
++    // packet arrives, so the first packet after a seek is never a
++    // continuation however the timeline happens to be shaped.
++    //
++    // That second condition is the one an earlier attempt got wrong. It asked
++    // the demuxer instead, marking packets from the geometry of the part they
++    // came from - a statement about the file, not about the decoder. A part
++    // whose d_start equals its start satisfies it for its whole life, the
++    // first packet after a seek into the middle of it included, so the drain
++    // was suppressed exactly where the clipping range has to be rebuilt and
++    // seeking broke.
++    if (pkt->segmented && p->packet_fed && pkt->segment_continuous &&
++        codec_reusable(p->codec, pkt->codec, pkt->segment_params_in_band))
++    {
++        // Only when this packet is actually the first of a new part. This
++        // function runs on every packet, and a mid-part packet takes the same
++        // branch - baseline reaches the same answer by comparing start and end
++        // and finding them unchanged. Logging unconditionally here put a line
++        // through JNI for every packet on both decoders, which is enough work
++        // on the decode thread to cost the frames it was added to measure.
++        if (pkt->start != p->start || pkt->end != p->end) {
++            MP_VERBOSE(p, "boundary: continuing across part, no drain\n");
++        }
++        return false;
++    }
++
      return (pkt->segmented && (pkt->start != p->start || pkt->end != p->end ||
 -                               pkt->codec != p->codec)) ||
-+                               !codec_reusable(p->codec, pkt->codec))) ||
++                               !codec_reusable(p->codec, pkt->codec,
++                                               pkt->segment_params_in_band))) ||
             (p->play_dir < 0 && pkt->back_restart && p->packet_fed);
  }
  
-@@ -996,6 +1045,15 @@ static void feed_packet(struct priv *p)
+@@ -996,6 +1114,15 @@ static void feed_packet(struct priv *p)
          mp_assert(!p->new_segment);
          p->new_segment = p->packet.data;
          p->packet = MP_EOF_FRAME;
@@ -548,16 +672,64 @@ index 7a2ed91..ad8c780 100644
 +        // travel with the packet.
 +        struct demux_packet *pkt = p->packet.data;
 +        if (pkt->codec && pkt->codec != p->codec &&
-+            codec_reusable(p->codec, pkt->codec))
++            codec_reusable(p->codec, pkt->codec, pkt->segment_params_in_band))
 +            p->codec = pkt->codec;
      }
  
      mp_assert(p->packet.type == MP_FRAME_PACKET || p->packet.type == MP_FRAME_EOF);
-@@ -1160,8 +1218,9 @@ static void read_frame(struct priv *p)
+@@ -1044,6 +1171,23 @@ static void feed_packet(struct priv *p)
+         packet->pts = packet->dts = MP_NOPTS_VALUE;
+     }
+ 
++    // Carry the new part's clipping without a drain.
++    //
++    // Only the end moves. The start stays where the part being left put it:
++    // frames still inside the decoder belong to that part, and clipping them
++    // against the new part's start would discard exactly the frames the drain
++    // was removed to keep. The codec pointer follows the packets, so the next
++    // reuse test compares against the part actually being decoded.
++    if (packet && packet->segmented && packet->segment_continuous &&
++        p->packet_fed &&
++        codec_reusable(p->codec, packet->codec, packet->segment_params_in_band))
++    {
++        if (packet->end != MP_NOPTS_VALUE && packet->end != p->end)
++            p->end = packet->end;
++        if (packet->codec)
++            p->codec = packet->codec;
++    }
++
+     mp_pin_in_write(p->decoder->f->pins[0], p->packet);
+     p->packet_fed = true;
+     p->packet = MP_NO_FRAME;
+@@ -1156,12 +1300,32 @@ static void read_frame(struct priv *p)
+         struct demux_packet *new_segment = p->new_segment;
+         p->new_segment = NULL;
+ 
+-        reset_decoder(p);
++        // Crossing into a part of the same stream does not flush the decoder.
++        //
++        // segment_ended means it has already been drained to EOF, so every
++        // frame it held has been emitted and the drain itself costs nothing.
++        // The flush that follows is what costs: on MediaCodec a decoded frame
++        // is a reference to a codec-owned output buffer, the frames just
++        // emitted are still queued in the VO holding those references, and
++        // avcodec_flush_buffers() invalidates every one of them. Decoded, in
++        // hand, and thrown away - which is the gap at a quality switch.
++        //
++        // Scoped to this call site on purpose. A seek resets the chain through
++        // decf_reset() and never reaches this branch, so seeking keeps
++        // flushing exactly as it always has, whatever the timeline looks like.
++        bool reusable = new_segment->segmented &&
++                        codec_reusable(p->codec, new_segment->codec,
++                                       new_segment->segment_params_in_band);
++        MP_VERBOSE(p, "boundary: %s decoder across part\n",
++                   reusable ? "keeping" : "flushing");
++        reset_decoder_state(p, !reusable);
  
          if (new_segment->segmented) {
              if (p->codec != new_segment->codec) {
-+                bool reuse = codec_reusable(p->codec, new_segment->codec);
++                bool reuse = codec_reusable(p->codec, new_segment->codec,
++                                            new_segment->segment_params_in_band);
                  p->codec = new_segment->codec;
 -                if (!decoder_wrapper_reinit(&p->public))
 +                if (!reuse && !decoder_wrapper_reinit(&p->public))
@@ -565,7 +737,7 @@ index 7a2ed91..ad8c780 100644
              }
  
 diff --git a/player/command.c b/player/command.c
-index ab2b30c..4068ac3 100644
+index ab2b30c47..4068ac388 100644
 --- a/player/command.c
 +++ b/player/command.c
 @@ -7127,6 +7127,25 @@ static void cmd_ab_loop(void *p)
