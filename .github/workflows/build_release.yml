@@ -4,9 +4,9 @@ name: release
 # A tag is a library release: every ABI the app ships is built in this repo's
 # own Docker builder (the same one used locally, so CI and a local build cannot
 # disagree about toolchains), the AAR is checked for what the app needs, and it
-# is attached to the tag's GitHub release. jitpack.yml serves that file under
-# com.github.SoAboveSoBelow:mpv-android-vidi:<tag>, which is what Vidi's
-# version catalog pins.
+# is attached to the tag's GitHub release as mpv-android-vidi-<tag>.aar. Vidi
+# reads that file from the release directly, pinned by its version catalog, so
+# the asset name is part of the contract.
 #
 # This replaced upstream's workflow, which built on the runner's own toolchain
 # and published to Maven Central under io.github.secozzi with upstream's
