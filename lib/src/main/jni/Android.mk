@@ -23,6 +23,13 @@ LOCAL_MODULE := libpostproc_mpv
 LOCAL_SRC_FILES := $(PREFIX)/lib/$(LOCAL_MODULE).so
 include $(PREBUILT_SHARED_LIBRARY)
 
+# Not mpv's: ffmpeg-kit's libavfilter.so needs libpostproc.so and its AAR does
+# not ship one - see the end of buildscripts/scripts/ffmpeg.sh.
+include $(CLEAR_VARS)
+LOCAL_MODULE := libpostproc
+LOCAL_SRC_FILES := $(PREFIX)/lib/$(LOCAL_MODULE).so
+include $(PREBUILT_SHARED_LIBRARY)
+
 include $(CLEAR_VARS)
 LOCAL_MODULE := libavutil_mpv
 LOCAL_SRC_FILES := $(PREFIX)/lib/$(LOCAL_MODULE).so

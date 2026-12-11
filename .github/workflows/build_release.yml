@@ -1,82 +1,70 @@
-name: CI
+name: release
+
+# AM (THE_MPV_FORK_IS_A_PINNED_RELEASE) -->
+# A tag is a library release: every ABI the app ships is built in this repo's
+# own Docker builder (the same one used locally, so CI and a local build cannot
+# disagree about toolchains), the AAR is checked for what the app needs, and it
+# is attached to the tag's GitHub release. jitpack.yml serves that file under
+# com.github.SoAboveSoBelow:mpv-android-vidi:<tag>, which is what Vidi's
+# version catalog pins.
+#
+# This replaced upstream's workflow, which built on the runner's own toolchain
+# and published to Maven Central under io.github.secozzi with upstream's
+# signing secrets - neither of which this fork has - as a draft release, whose
+# assets are not downloadable by anyone else.
+# <-- AM (THE_MPV_FORK_IS_A_PINNED_RELEASE)
 
 on:
   push:
     tags:
       - '*'
 
-  workflow_dispatch:
+permissions:
+  contents: write
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
-
-    permissions:
-      contents: write
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
 
     steps:
       - uses: actions/checkout@v6
-      - uses: actions/setup-java@v5
+
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: Download the SDK and sources
+        working-directory: buildscripts
+        run: ./docker-build.sh download
+
+      - name: Build mpv for every ABI the app ships
+        working-directory: buildscripts
+        run: |
+          for arch in armv7l arm64 x86 x86_64; do
+            ./docker-build.sh --arch "$arch" mpv
+          done
+
+      - name: Build the library
+        working-directory: buildscripts
+        run: ./docker-build.sh -n mpv-android
+
+      - name: Check the library before releasing it
+        run: |
+          aar=lib/build/outputs/aar/lib-release.aar
+          listing=$(unzip -l "$aar")
+          for abi in armeabi-v7a arm64-v8a x86 x86_64; do
+            for so in libmpv.so libplayer.so libavformat_mpv.so libpostproc.so libxml2.so; do
+              if ! grep -q " jni/$abi/$so\$" <<<"$listing"; then
+                echo "::error::$aar has no jni/$abi/$so"
+                exit 1
+              fi
+            done
+          done
+          cp "$aar" "mpv-android-vidi-$GITHUB_REF_NAME.aar"
+
+      - uses: softprops/action-gh-release@v2
         with:
-          java-version: '17'
-          distribution: temurin
-
-      - name: Export env vars
-        run: buildscripts/include/ci.sh export >>$GITHUB_ENV
-
-      - name: Install deps
-        run: |
-          sudo apt-get update
-          sudo apt-get install autoconf pkg-config libtool ninja-build python3-pip gperf
-          sudo pip3 install meson
-
-      - name: Build the release artifacts
-        run: |
-          set -x
-          unset ANDROID_SDK_ROOT
-          cd buildscripts
-          ./download.sh > /dev/null
-          ./buildall.sh --arch x86 mpv
-          ./buildall.sh --arch x86_64 mpv
-          ./buildall.sh --arch arm64 mpv
-          ./buildall.sh
-        env:
-          GRADLE_OPTS: -Xmx4G
-      - name: Get tag name
-        if: startsWith(github.ref, 'refs/tags/')
-        run: |
-          set -x
-          echo "VERSION_TAG=${GITHUB_REF/refs\/tags\//}" >> $GITHUB_ENV
-      - name: Copy build artifacts
-        if: startsWith(github.ref, 'refs/tags/')
-        run: |
-          set -e
-          mv lib/build/outputs/aar/lib-release.aar mpv-android-lib-${{ env.VERSION_TAG }}.aar
-      - name: Create Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ env.VERSION_TAG }}
-          name: mpv-android-lib ${{ env.VERSION_TAG }}
-          body: |
-            library version ${{ env.VERSION_TAG }}
-          files: |
-            mpv-android-lib-${{ env.VERSION_TAG }}.aar
-          draft: true
-          prerelease: false
-      - name: Publish Release
-        env:
-          SIGNING_KEY: ${{ secrets.SIGNING_KEY_BASE64 }}
-          SIGNING_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
-          SIGNING_KEY_ID: ${{ secrets.SIGNING_KEY_ID }}
-          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
-          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
-        run: |
-          echo "$SIGNING_KEY" | base64 -d > /tmp/keyring.gpg
-          ./gradlew publishAllPublicationsToMavenCentralRepository \
-            -Psigning.secretKeyRingFile=/tmp/keyring.gpg \
-            -Psigning.password="$SIGNING_PASSWORD" \
-            -Psigning.keyId="$SIGNING_KEY_ID" \
-            -PmavenCentralUsername="$MAVEN_CENTRAL_USERNAME" \
-            -PmavenCentralPassword="$MAVEN_CENTRAL_PASSWORD"
-          rm -f /tmp/keyring.gpg
+          name: mpv-android-vidi ${{ github.ref_name }}
+          files: mpv-android-vidi-${{ github.ref_name }}.aar
+          draft: false
+          fail_on_unmatched_files: true

@@ -5,7 +5,7 @@
 if [ "$1" == "build" ]; then
 	true
 elif [ "$1" == "clean" ]; then
-	rm -rf _build$ndk_suffix
+	rm -rf _build$ndk_suffix _build_postproc$ndk_suffix
 	exit 0
 else
 	exit 255
@@ -22,11 +22,15 @@ cpu=armv7-a
 cpuflags=
 [[ "$ndk_triple" == "arm"* ]] && cpuflags="$cpuflags -mfpu=neon -mcpu=cortex-a8"
 
-args=(
+cross_args=(
 	--target-os=android --enable-cross-compile
 	--cross-prefix=$ndk_triple- --cc=$CC --pkg-config=pkg-config --nm=llvm-nm
 	--arch=${ndk_triple%%-*} --cpu=$cpu
 	--extra-cflags="-I$prefix_dir/include $cpuflags" --extra-ldflags="-L$prefix_dir/lib"
+)
+
+args=(
+	"${cross_args[@]}"
 
 	--enable-{jni,mediacodec,mbedtls,libdav1d,libxml2} --disable-vulkan
 	--disable-static --enable-shared --enable-{gpl,version3}
@@ -69,3 +73,40 @@ for l in avcodec avdevice avfilter avformat avutil postproc swresample swscale; 
 	[ -f "$pcdir/lib${l}_mpv.pc" ] && cp "$pcdir/lib${l}_mpv.pc" "$pcdir/lib${l}.pc"
 	rm -f "$prefix_dir/lib/lib${l}".so*
 done
+
+# ffmpeg-kit's libpostproc.so.
+#
+# ffmpeg-kit 1.18 is built from aniyomi-mpv-lib's buildscripts (FFmpeg n7.1,
+# the same release as here) and its libavfilter.so lists libpostproc.so as
+# NEEDED, but its AAR does not ship one: it relies on the mpv library beside it
+# to provide it, as aniyomi-mpv-lib does. Once the libraries above gained the
+# _mpv suffix nothing provided it any more, so FFmpegKitConfig fails to load
+# and every download dies with UnsatisfiedLinkError. (libxml2.so, its other
+# outside dependency, is still shipped by this library under its plain name.)
+#
+# So build one more libpostproc, unsuffixed, from this same tree: it links
+# against the plain libavutil.so, which at runtime is ffmpeg-kit's - the same
+# n7.1 ABI. Only the library itself is installed; the libavutil.so this pass
+# builds to link against is not, so mpv's own ffmpeg stays the suffixed set.
+cd ..
+mkdir -p _build_postproc$ndk_suffix
+cd _build_postproc$ndk_suffix
+
+../configure "${cross_args[@]}" \
+	--disable-static --enable-shared --enable-gpl \
+	--disable-{stripping,doc,programs,everything} \
+	--disable-{avcodec,avformat,avdevice,avfilter,swresample,swscale} \
+	--enable-postproc
+
+make -j$cores
+
+kit_postproc="$prefix_dir/lib/libpostproc.so"
+cp libpostproc/libpostproc.so "$kit_postproc"
+
+dynamic=$(llvm-readelf -d "$kit_postproc")
+grep -q 'Library soname: \[libpostproc.so\]' <<<"$dynamic"
+grep -q 'Shared library: \[libavutil.so\]' <<<"$dynamic"
+if grep -q '_mpv' <<<"$dynamic"; then
+	echo "libpostproc.so for ffmpeg-kit links a suffixed library" >&2
+	exit 1
+fi

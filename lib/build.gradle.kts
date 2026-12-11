@@ -37,6 +37,10 @@ android {
             // it is mpv's own ffmpeg and has to ship with it. The entries are
             // kept so a tree with stale unsuffixed libraries in lib/src/main/libs
             // does not start shipping them again.
+            //
+            // libpostproc.so is deliberately absent: ffmpeg-kit's libavfilter.so
+            // needs it and ffmpeg-kit does not ship it, so this library builds
+            // and ships it for ffmpeg-kit (see buildscripts/scripts/ffmpeg.sh).
             excludes.addAll(
                listOf(
                    "**/libavcodec.so",

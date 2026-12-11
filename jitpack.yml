@@ -1,0 +1,7 @@
+# AM (THE_MPV_FORK_IS_A_PINNED_RELEASE): JitPack does not build this library -
+# its machines have no NDK toolchain for it. It installs the AAR the release
+# workflow attached to the tag (see buildscripts/jitpack/install.sh).
+jdk:
+  - openjdk17
+install:
+  - bash buildscripts/jitpack/install.sh
