@@ -1,5 +1,5 @@
 diff --git a/demux/demux.c b/demux/demux.c
-index 296993b63..e7687607d 100644
+index 296993b..e768760 100644
 --- a/demux/demux.c
 +++ b/demux/demux.c
 @@ -245,6 +245,13 @@ struct demux_internal {
@@ -97,7 +97,7 @@ index 296993b63..e7687607d 100644
                              struct sh_stream_group *group)
  {
 diff --git a/demux/demux.h b/demux/demux.h
-index 00e3f5ad1..fe3b30a2c 100644
+index 00e3f5a..fe3b30a 100644
 --- a/demux/demux.h
 +++ b/demux/demux.h
 @@ -153,6 +153,10 @@ typedef struct demuxer_desc {
@@ -137,7 +137,7 @@ index 00e3f5ad1..fe3b30a2c 100644
                            double ref_pts, bool selected);
  void demuxer_refresh_track(struct demuxer *demuxer, struct sh_stream *stream,
 diff --git a/demux/demux_timeline.c b/demux/demux_timeline.c
-index 56c10e7dd..fe514f10f 100644
+index 56c10e7..fe514f1 100644
 --- a/demux/demux_timeline.c
 +++ b/demux/demux_timeline.c
 @@ -17,17 +17,23 @@
@@ -420,7 +420,7 @@ index 56c10e7dd..fe514f10f 100644
 +    .replace_segments = d_replace_segments,
  };
 diff --git a/demux/packet.c b/demux/packet.c
-index 45160d7e0..b27457adb 100644
+index 45160d7..b27457a 100644
 --- a/demux/packet.c
 +++ b/demux/packet.c
 @@ -197,6 +197,8 @@ void demux_packet_copy_attribs(struct demux_packet *dst, struct demux_packet *sr
@@ -458,7 +458,7 @@ index 45160d7e0..b27457adb 100644
 +    return 0;
 +}
 diff --git a/demux/packet.h b/demux/packet.h
-index b959d513d..549da3032 100644
+index b959d51..549da30 100644
 --- a/demux/packet.h
 +++ b/demux/packet.h
 @@ -48,6 +48,19 @@ typedef struct demux_packet {
@@ -504,10 +504,37 @@ index b959d513d..549da3032 100644
  void demux_packet_unref_contents(struct demux_packet *dp);
  void demux_packet_unref(struct demux_packet *dp);
 diff --git a/filters/f_decoder_wrapper.c b/filters/f_decoder_wrapper.c
-index 7a2ed91d6..b943cb545 100644
+index 7a2ed91..5dfe24f 100644
 --- a/filters/f_decoder_wrapper.c
 +++ b/filters/f_decoder_wrapper.c
-@@ -311,7 +311,11 @@ static void thread_unlock(struct priv *p)
+@@ -16,6 +16,7 @@
+  */
+ 
+ #include <float.h>
++#include <string.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <stdbool.h>
+@@ -233,7 +234,18 @@ struct priv {
+     bool attached_picture;
+     bool pts_reset;
+     int attempt_framedrops; // try dropping this many frames
++    // Planned decimation, ordered by from: see mp_decoder_wrapper_set_decimation.
++    struct { double from, fraction; } decimation[16];
++    int num_decimation;
++    double decimation_applied; // what the decoder was last told
+     int dropped_frames; // total frames _probably_ dropped
++    // A quality switch that could not keep the decoder: when the part being
++    // left finished draining, and how long from then until the rebuilt
++    // decoder's first frame the last time (seconds, < 0 when never measured).
++    // This is the gap the screen has nothing new to show in, which the
++    // player plans its recovery from. Under cache_lock.
++    int64_t rebuild_started;
++    double rebuild_seconds;
+     int extra_hw_frames; // extra surfaces retained outside the decoder
+ 
+     // --- Decoder group.
+@@ -311,7 +323,11 @@ static void thread_unlock(struct priv *p)
  // seek reset. This distinction exists only when using timeline stuff (EDL and
  // ordered chapters). timeline stuff needs to reset the decoder state, but keep
  // some of the user-relevant state.
@@ -520,7 +547,7 @@ index 7a2ed91d6..b943cb545 100644
  {
      p->first_packet_pdts = MP_NOPTS_VALUE;
      p->start_pts = MP_NOPTS_VALUE;
-@@ -328,10 +332,15 @@ static void reset_decoder(struct priv *p)
+@@ -328,10 +344,15 @@ static void reset_decoder(struct priv *p)
      p->new_segment = NULL;
      p->start = p->end = MP_NOPTS_VALUE;
  
@@ -537,7 +564,60 @@ index 7a2ed91d6..b943cb545 100644
  static void decf_reset(struct mp_filter *f)
  {
      struct priv *p = f->priv;
-@@ -953,13 +962,122 @@ void mp_decoder_wrapper_set_start_pts(struct mp_decoder_wrapper *d, double pts)
+@@ -565,6 +586,35 @@ void mp_decoder_wrapper_set_frame_drops(struct mp_decoder_wrapper *d, int num)
+     mp_mutex_unlock(&p->cache_lock);
+ }
+ 
++void mp_decoder_wrapper_set_decimation(struct mp_decoder_wrapper *d,
++                                       double fraction, double from_pts)
++{
++    struct priv *p = d->f->priv;
++    mp_mutex_lock(&p->cache_lock);
++    int n = 0;
++    while (n < p->num_decimation && p->decimation[n].from < from_pts)
++        n++;
++    if (n >= MP_ARRAY_SIZE(p->decimation)) {
++        // Full: the oldest entry is the one no later packet can still need.
++        memmove(&p->decimation[0], &p->decimation[1],
++                sizeof(p->decimation[0]) * (MP_ARRAY_SIZE(p->decimation) - 1));
++        n = MP_ARRAY_SIZE(p->decimation) - 1;
++    }
++    p->decimation[n].from = from_pts;
++    p->decimation[n].fraction = MPCLAMP(fraction, 0.0, 1.0);
++    p->num_decimation = n + 1;
++    mp_mutex_unlock(&p->cache_lock);
++}
++
++double mp_decoder_wrapper_get_rebuild_seconds(struct mp_decoder_wrapper *d)
++{
++    struct priv *p = d->f->priv;
++    mp_mutex_lock(&p->cache_lock);
++    double res = p->rebuild_seconds;
++    mp_mutex_unlock(&p->cache_lock);
++    return res;
++}
++
+ int mp_decoder_wrapper_get_frames_dropped(struct mp_decoder_wrapper *d)
+ {
+     struct priv *p = d->f->priv;
+@@ -807,6 +857,16 @@ static bool process_decoded_frame(struct priv *p, struct mp_frame *frame)
+             demuxer_feed_caption(p->header, ccpkt);
+         }
+ 
++        // The rebuilt decoder's first frame ends the gap a switch opened.
++        if (p->rebuild_started) {
++            double gap = MP_TIME_NS_TO_S(mp_time_ns() - p->rebuild_started);
++            p->rebuild_started = 0;
++            mp_mutex_lock(&p->cache_lock);
++            p->rebuild_seconds = gap;
++            mp_mutex_unlock(&p->cache_lock);
++            MP_VERBOSE(p, "boundary: decoder rebuilt in %.0f ms\n", gap * 1e3);
++        }
++
+         // Stop hr-seek logic.
+         if (mpi->pts == MP_NOPTS_VALUE || mpi->pts >= p->start_pts)
+             p->start_pts = MP_NOPTS_VALUE;
+@@ -953,13 +1013,122 @@ void mp_decoder_wrapper_set_start_pts(struct mp_decoder_wrapper *d, double pts)
      p->start_pts = pts;
  }
  
@@ -661,7 +741,7 @@ index 7a2ed91d6..b943cb545 100644
             (p->play_dir < 0 && pkt->back_restart && p->packet_fed);
  }
  
-@@ -996,6 +1114,15 @@ static void feed_packet(struct priv *p)
+@@ -996,6 +1165,15 @@ static void feed_packet(struct priv *p)
          mp_assert(!p->new_segment);
          p->new_segment = p->packet.data;
          p->packet = MP_EOF_FRAME;
@@ -677,7 +757,42 @@ index 7a2ed91d6..b943cb545 100644
      }
  
      mp_assert(p->packet.type == MP_FRAME_PACKET || p->packet.type == MP_FRAME_EOF);
-@@ -1044,6 +1171,23 @@ static void feed_packet(struct priv *p)
+@@ -1011,11 +1189,34 @@ static void feed_packet(struct priv *p)
+ 
+         int framedrop_type = 0;
+ 
++        // The planned decimation in force for this packet: the last change at
++        // or before it. Decode order is what reaches the decoder, so dts where
++        // there is one; looked up rather than stepped through, so a seek back
++        // into a part played at another rate gets that part's rate.
++        double ts = packet ? (packet->dts != MP_NOPTS_VALUE ? packet->dts
++                                                            : packet->pts)
++                           : MP_NOPTS_VALUE;
++        double decimation = p->decimation_applied;
++
+         mp_mutex_lock(&p->cache_lock);
+         if (p->attempt_framedrops)
+             framedrop_type = 1;
++        if (ts != MP_NOPTS_VALUE) {
++            decimation = 0;
++            for (int n = 0; n < p->num_decimation; n++) {
++                if (p->decimation[n].from <= ts + 0.001)
++                    decimation = p->decimation[n].fraction;
++            }
++        }
+         mp_mutex_unlock(&p->cache_lock);
+ 
++        if (decimation != p->decimation_applied) {
++            MP_VERBOSE(p, "decimation: skipping %.0f%% of frames from %f\n",
++                       decimation * 100, ts);
++            p->decimation_applied = decimation;
++            p->decoder->control(p->decoder->f, VDCTRL_SET_DECIMATION, &decimation);
++        }
++
+         if (start_pts != MP_NOPTS_VALUE && packet && p->play_dir > 0 &&
+             packet->pts < start_pts - .005 && !p->has_broken_packet_pts)
+             framedrop_type = 2;
+@@ -1044,6 +1245,23 @@ static void feed_packet(struct priv *p)
          packet->pts = packet->dts = MP_NOPTS_VALUE;
      }
  
@@ -701,7 +816,7 @@ index 7a2ed91d6..b943cb545 100644
      mp_pin_in_write(p->decoder->f->pins[0], p->packet);
      p->packet_fed = true;
      p->packet = MP_NO_FRAME;
-@@ -1156,12 +1300,32 @@ static void read_frame(struct priv *p)
+@@ -1156,12 +1374,34 @@ static void read_frame(struct priv *p)
          struct demux_packet *new_segment = p->new_segment;
          p->new_segment = NULL;
  
@@ -724,6 +839,8 @@ index 7a2ed91d6..b943cb545 100644
 +                                       new_segment->segment_params_in_band);
 +        MP_VERBOSE(p, "boundary: %s decoder across part\n",
 +                   reusable ? "keeping" : "flushing");
++        if (!reusable)
++            p->rebuild_started = mp_time_ns();
 +        reset_decoder_state(p, !reusable);
  
          if (new_segment->segmented) {
@@ -736,16 +853,100 @@ index 7a2ed91d6..b943cb545 100644
                      mp_filter_internal_mark_failed(p->decf);
              }
  
+@@ -1446,6 +1686,7 @@ struct mp_decoder_wrapper *mp_decoder_wrapper_create(struct mp_filter *parent,
+     if (!p->decf)
+         goto error;
+     p->decf->priv = p;
++    p->rebuild_seconds = -1;
+     p->decf->log = public_f->log = p->log;
+     mp_filter_add_pin(p->decf, MP_PIN_OUT, "out");
+ 
+diff --git a/filters/f_decoder_wrapper.h b/filters/f_decoder_wrapper.h
+index b39d3f5..9f64253 100644
+--- a/filters/f_decoder_wrapper.h
++++ b/filters/f_decoder_wrapper.h
+@@ -50,6 +50,14 @@ void mp_decoder_wrapper_set_extra_hw_frames(struct mp_decoder_wrapper *d, int n)
+ // Legacy decoder framedrop control.
+ void mp_decoder_wrapper_set_frame_drops(struct mp_decoder_wrapper *d, int num);
+ int mp_decoder_wrapper_get_frames_dropped(struct mp_decoder_wrapper *d);
++// How long the last decoder rebuild at a quality switch left without a frame,
++// in seconds, or < 0 before one has happened.
++double mp_decoder_wrapper_get_rebuild_seconds(struct mp_decoder_wrapper *d);
++// Planned decimation: from the packet at [from_pts] on, skip [fraction] of all
++// frames before decode, taking only frames nothing references. Replaces any
++// planned change at or after [from_pts], as a timeline tail replacement does.
++void mp_decoder_wrapper_set_decimation(struct mp_decoder_wrapper *d,
++                                       double fraction, double from_pts);
+ 
+ double mp_decoder_wrapper_get_container_fps(struct mp_decoder_wrapper *d);
+ 
+@@ -78,6 +86,8 @@ enum dec_ctrl {
+     VDCTRL_GET_BFRAMES,
+     // framedrop mode: 0=none, 1=standard, 2=hrseek
+     VDCTRL_SET_FRAMEDROP,
++    // double*: fraction of frames to skip before decode (planned decimation)
++    VDCTRL_SET_DECIMATION,
+     // int*: extra hw surfaces retained
+     VDCTRL_SET_EXTRA_HW_FRAMES,
+     VDCTRL_CHECK_FORCED_EOF,
 diff --git a/player/command.c b/player/command.c
-index ab2b30c47..4068ac388 100644
+index ab2b30c..b4c984f 100644
 --- a/player/command.c
 +++ b/player/command.c
-@@ -7127,6 +7127,25 @@ static void cmd_ab_loop(void *p)
+@@ -775,6 +775,23 @@ static int mp_property_frame_drop_dec(void *ctx, struct m_property *prop,
+                              mp_decoder_wrapper_get_frames_dropped(dec));
+ }
+ 
++// The gap the last decoder rebuild at a quality switch opened: from the part
++// being left finishing its drain to the new decoder's first frame. The player
++// sizes the decoding margin it plans after a switch from this.
++static int mp_property_decoder_rebuild_time(void *ctx, struct m_property *prop,
++                                            int action, void *arg)
++{
++    MPContext *mpctx = ctx;
++    struct mp_decoder_wrapper *dec = mpctx->vo_chain && mpctx->vo_chain->track
++        ? mpctx->vo_chain->track->dec : NULL;
++    if (!dec)
++        return M_PROPERTY_UNAVAILABLE;
++    double seconds = mp_decoder_wrapper_get_rebuild_seconds(dec);
++    if (seconds < 0)
++        return M_PROPERTY_UNAVAILABLE;
++    return m_property_double_ro(action, arg, seconds);
++}
++
+ static int mp_property_mistimed_frame_count(void *ctx, struct m_property *prop,
+                                             int action, void *arg)
+ {
+@@ -4732,6 +4749,7 @@ static const struct m_property mp_properties_base[] = {
+     {"display-width", mp_property_display_resolution},
+     {"display-height", mp_property_display_resolution},
+     {"decoder-frame-drop-count", mp_property_frame_drop_dec},
++    {"decoder-rebuild-time", mp_property_decoder_rebuild_time},
+     {"frame-drop-count", mp_property_frame_drop_vo},
+     {"vo-delayed-frame-count", mp_property_vo_delayed_frame_count},
+     {"vo-presentation-delay", mp_property_vo_presentation_delay},
+@@ -7127,6 +7145,41 @@ static void cmd_ab_loop(void *p)
      }
  }
  
 +// Change what the timeline plays from a given point onwards, without
 +// interrupting what is already buffered. See demux_replace_timeline_tail().
++// Planned decimation, set at a point ahead the way a rendition switch is: see
++// mp_decoder_wrapper_set_decimation().
++static void cmd_video_decimate(void *p)
++{
++    struct mp_cmd_ctx *cmd = p;
++    struct MPContext *mpctx = cmd->mpctx;
++    struct vo_chain *vo_c = mpctx->vo_chain;
++
++    if (!vo_c || !vo_c->track || !vo_c->track->dec) {
++        cmd->success = false;
++        return;
++    }
++    mp_decoder_wrapper_set_decimation(vo_c->track->dec, cmd->args[0].v.d,
++                                      cmd->args[1].v.d);
++}
++
 +static void cmd_timeline_replace_tail(void *p)
 +{
 +    struct mp_cmd_ctx *cmd = p;
@@ -766,10 +967,14 @@ index ab2b30c47..4068ac388 100644
  static void cmd_align_cache_ab(void *p)
  {
      struct mp_cmd_ctx *cmd = p;
-@@ -8165,6 +8184,12 @@ const struct mp_cmd_def mp_cmds[] = {
+@@ -8165,6 +8218,16 @@ const struct mp_cmd_def mp_cmds[] = {
  
      { "ab-loop-align-cache", cmd_align_cache_ab },
  
++    { "video-decimate", cmd_video_decimate, {
++        {"fraction", OPT_DOUBLE(v.d)},
++        {"from", OPT_DOUBLE(v.d)} } },
++
 +    { "timeline-replace-tail", cmd_timeline_replace_tail, {
 +        {"par", OPT_INT(v.i)},
 +        {"from", OPT_DOUBLE(v.d)},
@@ -779,3 +984,65 @@ index ab2b30c47..4068ac388 100644
      { "begin-vo-dragging", cmd_begin_vo_dragging },
  
      { "update-clipboard", cmd_update_clipboard,
+diff --git a/video/decode/vd_lavc.c b/video/decode/vd_lavc.c
+index a1834e2..edc4203 100644
+--- a/video/decode/vd_lavc.c
++++ b/video/decode/vd_lavc.c
+@@ -221,6 +221,9 @@ typedef struct lavc_ctx {
+ 
+     bool intra_only;
+     int framedrop_flags;
++    double decimation;
++    bool decimation_dirty;
++    AVCodecContext *decimation_avctx;
+     int extra_hw_frames_hint; // VDCTRL_SET_EXTRA_HW_FRAMES
+ 
+     bool hw_probing;
+@@ -1189,6 +1192,17 @@ static void prepare_decoding(struct mp_filter *vd)
+     if (!avctx)
+         return;
+ 
++    // Planned decimation is the decoder's own option, where it has one: only
++    // a decoder that sees the bitstream knows which frames nothing references
++    // (the fork's MediaCodec wrapper - ffmpeg_mediacodec_skip_frame.patch).
++    // Re-applied after a reinit, which builds a new context.
++    if (ctx->decimation_dirty || ctx->decimation_avctx != avctx) {
++        if (ctx->decimation > 0 || ctx->decimation_avctx == avctx)
++            av_opt_set_double(avctx->priv_data, "skip_fraction", ctx->decimation, 0);
++        ctx->decimation_dirty = false;
++        ctx->decimation_avctx = avctx;
++    }
++
+     int drop = ctx->framedrop_flags;
+     if (drop == 1) {
+         avctx->skip_frame = opts->framedrop;    // normal framedrop
+@@ -1430,6 +1444,10 @@ static int control(struct mp_filter *vd, enum dec_ctrl cmd, void *arg)
+     case VDCTRL_SET_FRAMEDROP:
+         ctx->framedrop_flags = *(int *)arg;
+         return CONTROL_TRUE;
++    case VDCTRL_SET_DECIMATION:
++        ctx->decimation = *(double *)arg;
++        ctx->decimation_dirty = true;
++        return CONTROL_TRUE;
+     case VDCTRL_SET_EXTRA_HW_FRAMES:
+         ctx->extra_hw_frames_hint = *(int *)arg;
+         return CONTROL_TRUE;
+diff --git a/video/out/hwdec/hwdec_aimagereader.c b/video/out/hwdec/hwdec_aimagereader.c
+index 55883c0..6c3113f 100644
+--- a/video/out/hwdec/hwdec_aimagereader.c
++++ b/video/out/hwdec/hwdec_aimagereader.c
+@@ -344,6 +344,14 @@ static int mapper_map(struct ra_hwdec_mapper *mapper)
+             return -1;
+         AVMediaCodecBuffer *buffer = (AVMediaCodecBuffer *)mapper->src->planes[3];
+         int err = av_mediacodec_release_buffer(buffer, 1);
++        // Nothing rendered: a frame from a decoder flushed since it was
++        // decoded - the ones still queued when a quality switch rebuilds the
++        // decoder. Routine at a switch, and nothing will arrive to wait for
++        // (this fork's FFmpeg reports it as ENOENT instead of success).
++        if (err == AVERROR(ENOENT)) {
++            MP_VERBOSE(p, "Frame from a flushed decoder, nothing to show\n");
++            return 0;
++        }
+         if (err != 0) {
+             char errstr[80];
+             av_strerror(err, errstr, sizeof(errstr));

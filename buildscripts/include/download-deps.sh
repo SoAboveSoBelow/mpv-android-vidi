@@ -24,6 +24,7 @@ if [ ! -d ffmpeg ]; then
     git apply ../../patches/ffmpeg_force_mpegts.patch
     git apply ../../patches/ffmpeg_mediacodec_adaptive.patch
     git apply ../../patches/ffmpeg_hls_seek_before_first_timestamp.patch
+    git apply ../../patches/ffmpeg_mediacodec_skip_frame.patch
     cd ..
 fi
 

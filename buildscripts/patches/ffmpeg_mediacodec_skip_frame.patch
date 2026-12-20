@@ -1,0 +1,173 @@
+diff --git a/libavcodec/mediacodec.c b/libavcodec/mediacodec.c
+index 33bde81..8c81354 100644
+--- a/libavcodec/mediacodec.c
++++ b/libavcodec/mediacodec.c
+@@ -98,7 +98,15 @@ int av_mediacodec_release_buffer(AVMediaCodecBuffer *buffer, int render)
+         return ff_AMediaCodec_releaseOutputBuffer(ctx->codec, buffer->index, render);
+     }
+ 
+-    return 0;
++    /* Nothing was rendered: the buffer was released already, or belongs to a
++     * codec that has been flushed since (a stale serial). Say so rather than
++     * report success - a caller that renders to a surface waits for the
++     * frame it asked for to arrive there, and for one that never will that
++     * wait runs out its whole timeout. mpv's image reader did exactly that for
++     * every frame still queued when a quality switch rebuilt the decoder:
++     * 100 ms each, added to the gap on screen. ENOENT is the code it already
++     * treats as "nothing to wait for". */
++    return AVERROR(ENOENT);
+ }
+ 
+ int av_mediacodec_render_buffer_at_time(AVMediaCodecBuffer *buffer, int64_t time)
+diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
+index c67a2de..01e9600 100644
+--- a/libavcodec/mediacodecdec.c
++++ b/libavcodec/mediacodecdec.c
+@@ -60,6 +60,14 @@ typedef struct MediaCodecH264DecContext {
+ 
+     int max_width;
+     int max_height;
++
++    /* Planned decimation: the fraction of frames to skip before decode,
++     * taken only from frames nothing references. Set at runtime by the
++     * player; counted afresh whenever it changes. */
++    double skip_fraction;
++    double skip_fraction_counted;
++    int64_t frames_seen;
++    int64_t frames_skipped;
+ } MediaCodecH264DecContext;
+ 
+ static av_cold int mediacodec_decode_close(AVCodecContext *avctx)
+@@ -520,6 +528,108 @@ done:
+     return ret;
+ }
+ 
++/*
++ * What a packet holds, as far as skipping it goes: -1 if it is not a frame
++ * that may be skipped (no picture, or it carries parameter sets), 0 for a
++ * frame something references, 1 for a frame nothing references.
++ *
++ * The packets here have been through the mp4toannexb filter, so they are
++ * Annex B, and the first VCL NAL unit says what the frame is. Only H.264 and
++ * HEVC are read; anything else reports every frame as referenced.
++ */
++static int mediacodec_frame_class(AVCodecContext *avctx, const AVPacket *pkt)
++{
++    const int h264 = avctx->codec_id == AV_CODEC_ID_H264;
++    const int hevc = avctx->codec_id == AV_CODEC_ID_HEVC;
++    const uint8_t *p, *end;
++
++    if (pkt->size <= 0)
++        return -1;
++    if (!h264 && !hevc)
++        return 0;
++
++    p = pkt->data;
++    end = pkt->data + pkt->size;
++    while (end - p > 3) {
++        int type;
++        if (p[0] != 0 || p[1] != 0 || p[2] != 1) {
++            p++;
++            continue;
++        }
++        p += 3;
++        if (h264) {
++            type = p[0] & 0x1f;
++            if (type == 7 || type == 8)
++                return -1;
++            if (type == 1 || type == 5)
++                return (p[0] & 0x60) == 0;
++        } else {
++            type = (p[0] >> 1) & 0x3f;
++            if (type >= 32 && type <= 34)
++                return -1;
++            /* Sub-layer non-reference pictures: TRAIL_N, TSA_N, STSA_N,
++             * RADL_N, RASL_N and the reserved RSV_VCL_N10/12/14. */
++            if (type < 32)
++                return type <= 14 && !(type & 1);
++        }
++    }
++    return -1;
++}
++
++/*
++ * Whether to drop a packet before it reaches MediaCodec, for either of the
++ * two ways a player asks for fewer frames:
++ *
++ * - avctx->skip_frame, which every other decoder applies while decoding and
++ *   a player that has fallen behind asks for (mpv's decoder framedrop).
++ *   MediaCodec decodes inside the codec, so without this the request was
++ *   ignored: every frame was decoded in full and the late ones thrown away
++ *   afterwards, which frees no decoding time.
++ * - skip_fraction, a planned decimation: a steady share of frames skipped so
++ *   a rendition the device cannot decode at full rate plays at a lower one in
++ *   sync. Spread evenly: a frame nothing references is skipped whenever fewer
++ *   than skip_fraction of the frames seen so far have been.
++ *
++ * A frame is only ever dropped if nothing can reference it, so the frames
++ * after it decode exactly as they would have, and a packet carrying parameter
++ * sets is always kept.
++ */
++static int mediacodec_should_skip(AVCodecContext *avctx, MediaCodecH264DecContext *s,
++                                  const AVPacket *pkt)
++{
++    const enum AVDiscard skip = avctx->skip_frame;
++    int cls;
++
++    if (pkt->size <= 0)
++        return 0;
++    if (skip >= AVDISCARD_ALL)
++        return 1;
++    if (skip >= AVDISCARD_NONKEY && !(pkt->flags & AV_PKT_FLAG_KEY))
++        return 1;
++
++    cls = mediacodec_frame_class(avctx, pkt);
++    if (cls < 0)
++        return 0;
++
++    if (s->skip_fraction != s->skip_fraction_counted) {
++        s->skip_fraction_counted = s->skip_fraction;
++        s->frames_seen = 0;
++        s->frames_skipped = 0;
++    }
++    s->frames_seen++;
++
++    /* AVDISCARD_NONREF and the levels below NONKEY: only what nothing
++     * references, which is all that can be told without a slice header. */
++    if (cls == 1 && skip >= AVDISCARD_NONREF)
++        return 1;
++    if (cls == 1 && s->skip_fraction > 0 &&
++        s->frames_skipped < s->skip_fraction * s->frames_seen) {
++        s->frames_skipped++;
++        return 1;
++    }
++    return 0;
++}
++
+ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+ {
+     MediaCodecH264DecContext *s = avctx->priv_data;
+@@ -598,6 +708,14 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+         } else if (ret < 0) {
+             return ret;
+         }
++
++        if (mediacodec_should_skip(avctx, s, &s->buffered_pkt)) {
++            av_log(avctx, AV_LOG_DEBUG,
++                   "skip_frame %d, skip_fraction %.2f: dropping a frame nothing references before decode\n",
++                   avctx->skip_frame, s->skip_fraction);
++            av_packet_unref(&s->buffered_pkt);
++            continue;
++        }
+     }
+ 
+     return AVERROR(EAGAIN);
+@@ -636,6 +754,8 @@ static const AVOption ff_mediacodec_vdec_options[] = {
+                    OFFSET(max_width), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, VD },
+     { "max_height", "Largest frame height that may occur mid-stream (adaptive playback)",
+                    OFFSET(max_height), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, VD },
++    { "skip_fraction", "Fraction of frames to skip before decode, taking only frames nothing references",
++                   OFFSET(skip_fraction), AV_OPT_TYPE_DOUBLE, {.dbl = 0}, 0, 1, VD },
+     { NULL }
+ };
+ 
